@@ -20,7 +20,7 @@ Add to your `opencode.json`:
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-throughput"]
+  "plugins": ["opencode-throughput"]
 }
 ```
 
@@ -89,7 +89,7 @@ The plugin hooks into OpenCode's event system:
 
 ```json
 {
-  "plugin": ["file:///absolute/path/to/opencode-throughput/src/index.ts"]
+  "plugins": ["file:///absolute/path/to/opencode-throughput/src/index.ts"]
 }
 ```
 
