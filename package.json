@@ -1,15 +1,14 @@
 {
   "name": "opencode-throughput",
-  "version": "1.2.0",
+  "version": "2.2.0",
   "description": "Real-time LLM performance monitoring plugin for OpenCode. Tracks TTFT, TPS, latency, token usage and cost per model with toast notifications and JSONL logging.",
   "type": "module",
-  "main": "./src/index.ts",
+  "main": "./dist/index.js",
   "exports": {
-    ".": "./src/index.ts",
-    "./plugins/*": "./src/plugins/*"
+    ".": "./dist/index.js"
   },
   "files": [
-    "src"
+    "dist"
   ],
   "scripts": {
     "build": "bun build src/index.ts --outdir dist --target node",
