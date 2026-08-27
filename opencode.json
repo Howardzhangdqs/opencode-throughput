@@ -1,4 +1,4 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["./src/index.ts"]
+  "plugins": ["file:///tmp/opencode/opencode-throughput/src/index.ts"]
 }
