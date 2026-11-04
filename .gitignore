@@ -4,6 +4,7 @@ dist/
 .DS_Store
 *.log
 bun.lock
+package-lock.json
 .opencode/node_modules/
 .opencode/bun.lock
 .opencode/*.md
