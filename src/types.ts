@@ -17,21 +17,26 @@ export type LogEntry = {
   finish: string | undefined
 }
 
-export type ModelStats = {
-  model: string
-  count: number
-  avgTTFT: number
-  avgTPS: number
-  avgLatency: number
-  minTTFT: number
-  maxTTFT: number
-  minLatency: number
-  maxLatency: number
-  totalInputTokens: number
-  totalOutputTokens: number
-  totalReasoningTokens: number
-  totalCacheReadTokens: number
-  totalCacheWriteTokens: number
-  totalCost: number
-  lastUpdated: number
+/**
+ * The OpenCode V2 events the plugin consumes. Only the fields that are read are
+ * declared, so both the server event stream and the TUI data store satisfy it.
+ */
+export type TrackedEvent = {
+  type: string
+  created: number
+  data?: {
+    sessionID?: string
+    assistantMessageID?: string
+    model?: { id?: string; providerID?: string }
+    started?: number
+    finish?: string
+    cost?: number
+    tokens?: {
+      input?: number
+      output?: number
+      reasoning?: number
+      cache?: { read?: number; write?: number }
+    }
+    error?: { message?: string }
+  }
 }

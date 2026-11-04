@@ -1,679 +1,279 @@
-import { describe, test, expect, beforeEach, afterEach } from "bun:test"
-import fs from "fs"
-import os from "os"
-import path from "path"
-import type { LogEntry } from "../src/types.js"
+import { describe, test, beforeEach } from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { buildLogMsg, createStepTracker, formatMs, formatNum, toastVariant } from "../src/metrics.ts"
+import { buildBenchmarkReport, writePerfFile } from "../src/report.ts"
+import type { LogEntry, TrackedEvent } from "../src/types.ts"
 
-const TEST_DIR = path.join(os.tmpdir(), "opencode-throughput-test-" + process.pid)
-const REAL_LOG_DIR = path.join(os.homedir(), ".opencode")
-const REAL_LOG_FILE = path.join(REAL_LOG_DIR, "throughput.jsonl")
+/** Fixed clock so the tracker's stale-step pruning never interferes with fixtures. */
+const BASE = 1_700_000_000_000
+const clock = () => BASE + 60_000
 
-const logCalls: Array<{ service: string; level: string; message: string; extra: any }> = []
-let baseLogCount = 0
-
-const mockClient = {
-  app: {
-    log: async (opts: any) => {
-      logCalls.push(opts.body)
-      return true
-    },
-  },
-}
-
-function getLogContent(): LogEntry[] {
-  if (!fs.existsSync(REAL_LOG_FILE)) return []
-  return fs
-    .readFileSync(REAL_LOG_FILE, "utf-8")
-    .split("\n")
-    .filter((l: string) => l.trim())
-    .map((l: string) => JSON.parse(l) as LogEntry)
-}
-
-function removeLastLineFromLog() {
-  if (!fs.existsSync(REAL_LOG_FILE)) return
-  const content = fs.readFileSync(REAL_LOG_FILE, "utf-8")
-  const lines = content.split("\n").filter((l: string) => l.trim())
-  if (lines.length === 0) {
-    fs.unlinkSync(REAL_LOG_FILE)
-  } else {
-    lines.pop()
-    fs.writeFileSync(REAL_LOG_FILE, lines.join("\n") + "\n", "utf-8")
-  }
-}
-
-function makeAssistantMessage(overrides: Record<string, any> = {}) {
-  return {
-    id: "msg-1",
+const stepStarted = (overrides: Partial<TrackedEvent["data"]> = {}): TrackedEvent => ({
+  type: "session.step.started",
+  created: BASE + 1_000,
+  data: {
     sessionID: "sess-1",
-    role: "assistant",
-    providerID: "anthropic",
-    modelID: "claude-sonnet-4",
-    time: { created: Date.now() - 5000, completed: Date.now() },
-    tokens: { input: 1000, output: 500, reasoning: 0, cache: { read: 200, write: 100 } },
+    assistantMessageID: "msg-1",
+    model: { id: "claude-sonnet-4", providerID: "anthropic" },
+    started: BASE + 1_000,
+    ...overrides,
+  },
+})
+
+const streamed = (type = "session.text.started", created = BASE + 3_000): TrackedEvent => ({
+  type,
+  created,
+  data: { sessionID: "sess-1", assistantMessageID: "msg-1" },
+})
+
+const stepEnded = (overrides: Partial<TrackedEvent["data"]> = {}, created = BASE + 6_000): TrackedEvent => ({
+  type: "session.step.ended",
+  created,
+  data: {
+    sessionID: "sess-1",
+    assistantMessageID: "msg-1",
+    finish: "stop",
+    cost: 0.01,
+    tokens: { input: 1000, output: 300, reasoning: 0, cache: { read: 200, write: 100 } },
+    ...overrides,
+  },
+})
+
+function entry(overrides: Partial<LogEntry> = {}): LogEntry {
+  return {
+    ts: "2026-03-21T10:00:00Z",
+    model: "a/b",
+    providerID: "a",
+    modelID: "b",
+    sessionID: "s1",
+    messageID: "m1",
+    ttft_ms: 2000,
+    tps: 50,
+    latency_ms: 5000,
+    inputTokens: 1000,
+    outputTokens: 500,
+    reasoningTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
     cost: 0.01,
     finish: "stop",
     ...overrides,
   }
 }
 
-async function createPlugin() {
-  const { ThroughputPlugin } = await import("../src/plugins/throughput.js")
-  const hooks = await ThroughputPlugin({ client: mockClient } as any)
-  return hooks
-}
+describe("step tracker", () => {
+  test("started -> first token -> ended produces all metrics", () => {
+    const tracker = createStepTracker(clock)
+    assert.equal(tracker.handle(stepStarted()), undefined)
+    assert.equal(tracker.handle(streamed()), undefined)
 
-function snapshotNewEntries(): LogEntry[] {
-  const all = getLogContent()
-  return all.slice(baseLogCount)
-}
-
-function cleanupNewEntries() {
-  const all = getLogContent()
-  const toRemove = all.length - baseLogCount
-  for (let i = 0; i < toRemove; i++) {
-    removeLastLineFromLog()
-  }
-}
-
-beforeEach(() => {
-  logCalls.length = 0
-  baseLogCount = getLogContent().length
-})
-
-afterEach(() => {
-  cleanupNewEntries()
-})
-
-describe("event handling: complete flow", () => {
-  test("part.updated -> message.updated: TTFT, TPS, latency, tokens, cost all recorded", async () => {
-    const hooks = await createPlugin()
-    const createdTime = Date.now() - 5000
-    const completedTime = Date.now()
-    const partStartTime = createdTime + 2000
-
-    await hooks.event!({
-      event: {
-        type: "message.part.updated",
-        properties: {
-          part: {
-            type: "text",
-            messageID: "msg-1",
-            time: { start: partStartTime },
-          },
-        },
-      } as any,
-    })
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            time: { created: createdTime, completed: completedTime },
-          }),
-        },
-      } as any,
-    })
-
-    expect(logCalls.length).toBe(1)
-    expect(logCalls[0].service).toBe("opencode-throughput")
-    expect(logCalls[0].level).toBe("info")
-    expect(logCalls[0].message).toContain("claude-sonnet-4")
-    expect(logCalls[0].message).toContain("TTFT")
-    expect(logCalls[0].message).toContain("tok/s")
-    expect(logCalls[0].extra.ttft_ms).toBe(2000)
-    expect(logCalls[0].extra.tps).toBeGreaterThan(0)
-    expect(logCalls[0].extra.latency_ms).toBe(5000)
-    expect(logCalls[0].extra.inputTokens).toBe(1000)
-    expect(logCalls[0].extra.outputTokens).toBe(500)
-    expect(logCalls[0].extra.cost).toBe(0.01)
-
-    const logs = snapshotNewEntries()
-    expect(logs.length).toBe(1)
-    expect(logs[0].ttft_ms).toBe(2000)
-    expect(logs[0].latency_ms).toBe(5000)
-    expect(logs[0].tps).toBeGreaterThan(0)
-    expect(logs[0].model).toBe("anthropic/claude-sonnet-4")
-    expect(logs[0].inputTokens).toBe(1000)
-    expect(logs[0].outputTokens).toBe(500)
-    expect(logs[0].reasoningTokens).toBe(0)
-    expect(logs[0].cacheReadTokens).toBe(200)
-    expect(logs[0].cacheWriteTokens).toBe(100)
-    expect(logs[0].cost).toBe(0.01)
-    expect(logs[0].finish).toBe("stop")
-    expect(logs[0].sessionID).toBe("sess-1")
+    const log = tracker.handle(stepEnded())
+    assert.ok(log)
+    assert.equal(log.ttft_ms, 2000)
+    assert.equal(log.latency_ms, 5000)
+    assert.equal(log.tps, 100) // 300 tokens over 3000ms
+    assert.equal(log.model, "anthropic/claude-sonnet-4")
+    assert.equal(log.providerID, "anthropic")
+    assert.equal(log.modelID, "claude-sonnet-4")
+    assert.equal(log.sessionID, "sess-1")
+    assert.equal(log.messageID, "msg-1")
+    assert.equal(log.inputTokens, 1000)
+    assert.equal(log.outputTokens, 300)
+    assert.equal(log.cacheReadTokens, 200)
+    assert.equal(log.cacheWriteTokens, 100)
+    assert.equal(log.cost, 0.01)
+    assert.equal(log.finish, "stop")
   })
 
-  test("no TTFT when message.part.updated is missing", async () => {
-    const hooks = await createPlugin()
-    const createdTime = Date.now() - 5000
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            time: { created: createdTime, completed: Date.now() },
-          }),
-        },
-      } as any,
-    })
-
-    expect(logCalls[0].extra.ttft_ms).toBeNull()
-    const logs = snapshotNewEntries()
-    expect(logs[0].ttft_ms).toBeNull()
+  test("reasoning chunks also mark the first output", () => {
+    const tracker = createStepTracker(clock)
+    tracker.handle(stepStarted())
+    tracker.handle(streamed("session.reasoning.started", BASE + 2_500))
+    const log = tracker.handle(stepEnded())
+    assert.equal(log?.ttft_ms, 1500)
   })
 
-  test("no TTFT when part is not text type", async () => {
-    const hooks = await createPlugin()
-
-    await hooks.event!({
-      event: {
-        type: "message.part.updated",
-        properties: {
-          part: {
-            type: "tool_use",
-            messageID: "msg-1",
-            time: { start: Date.now() - 3000 },
-          },
-        },
-      } as any,
-    })
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            time: { created: Date.now() - 5000, completed: Date.now() },
-          }),
-        },
-      } as any,
-    })
-
-    expect(logCalls[0].extra.ttft_ms).toBeNull()
+  test("no first output: TTFT and TPS are null, latency still measured", () => {
+    const tracker = createStepTracker(clock)
+    tracker.handle(stepStarted())
+    const log = tracker.handle(stepEnded())
+    assert.ok(log)
+    assert.equal(log.ttft_ms, null)
+    assert.equal(log.tps, null)
+    assert.equal(log.latency_ms, 5000)
   })
 
-  test("no TTFT when part has no time.start", async () => {
-    const hooks = await createPlugin()
+  test("zero output tokens: TPS is null", () => {
+    const tracker = createStepTracker(clock)
+    tracker.handle(stepStarted())
+    tracker.handle(streamed())
+    const log = tracker.handle(
+      stepEnded({ tokens: { input: 1000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } })
+    )
+    assert.equal(log?.tps, null)
+  })
 
-    await hooks.event!({
-      event: {
-        type: "message.part.updated",
-        properties: {
-          part: {
-            type: "text",
-            messageID: "msg-1",
-          },
-        },
-      } as any,
+  test("end event without a start event is ignored", () => {
+    const tracker = createStepTracker(clock)
+    assert.equal(tracker.handle(stepEnded()), undefined)
+  })
+
+  test("missing token and cost fields default to zero", () => {
+    const tracker = createStepTracker(clock)
+    tracker.handle(stepStarted())
+    const log = tracker.handle(stepEnded({ tokens: undefined, cost: undefined }))
+    assert.equal(log?.inputTokens, 0)
+    assert.equal(log?.outputTokens, 0)
+    assert.equal(log?.reasoningTokens, 0)
+    assert.equal(log?.cost, 0)
+  })
+
+  test("failed step is logged with an error finish", () => {
+    const tracker = createStepTracker(clock)
+    tracker.handle(stepStarted())
+    const log = tracker.handle({
+      type: "session.step.failed",
+      created: BASE + 4_000,
+      data: {
+        sessionID: "sess-1",
+        assistantMessageID: "msg-1",
+        cost: 0.002,
+        tokens: { input: 10, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      },
     })
+    assert.ok(log)
+    assert.equal(log.finish, "error")
+    assert.equal(log.latency_ms, 3000)
+    assert.equal(toastVariant(log), "warning")
+  })
 
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            time: { created: Date.now() - 5000, completed: Date.now() },
-          }),
-        },
-      } as any,
+  test("failed execution clears pending steps", () => {
+    const tracker = createStepTracker(clock)
+    tracker.handle(stepStarted())
+    tracker.handle({
+      type: "session.execution.failed",
+      created: BASE + 2_000,
+      data: { sessionID: "sess-1" },
     })
+    assert.equal(tracker.pending.size, 0)
+    assert.equal(tracker.handle(stepEnded()), undefined)
+  })
 
-    expect(logCalls[0].extra.ttft_ms).toBeNull()
+  test("abandoned steps are pruned after 15 minutes", () => {
+    let now = BASE + 1_000
+    const tracker = createStepTracker(() => now)
+    tracker.handle(stepStarted())
+    assert.equal(tracker.pending.size, 1)
+    now = BASE + 1_000 + 16 * 60 * 1000
+    tracker.handle({ type: "unrelated", created: now })
+    assert.equal(tracker.pending.size, 0)
+  })
+
+  test("concurrent steps from different messages stay separate", () => {
+    const tracker = createStepTracker(clock)
+    tracker.handle(stepStarted())
+    tracker.handle(stepStarted({ assistantMessageID: "msg-2", model: { id: "gpt-5", providerID: "openai" } }))
+    tracker.handle(streamed())
+
+    const first = tracker.handle(stepEnded())
+    const second = tracker.handle(stepEnded({ assistantMessageID: "msg-2" }, BASE + 8_000))
+    assert.equal(first?.model, "anthropic/claude-sonnet-4")
+    assert.equal(second?.model, "openai/gpt-5")
+    assert.equal(second?.latency_ms, 7000)
   })
 })
 
-describe("edge cases", () => {
-  test("message without time.created AND time.completed: skip entirely", async () => {
-    const hooks = await createPlugin()
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            time: { completed: Date.now() },
-          }),
-        },
-      } as any,
-    })
-
-    expect(logCalls.length).toBe(0)
-    expect(snapshotNewEntries().length).toBe(0)
+describe("formatting", () => {
+  test("formatMs", () => {
+    assert.equal(formatMs(null), "N/A")
+    assert.equal(formatMs(250), "250ms")
+    assert.equal(formatMs(2500), "2.5s")
+    assert.equal(formatMs(90_000), "1.5m")
   })
 
-  test("message without time.completed: no trigger", async () => {
-    const hooks = await createPlugin()
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            time: { created: Date.now() },
-          }),
-        },
-      } as any,
-    })
-
-    expect(logCalls.length).toBe(0)
+  test("formatNum", () => {
+    assert.equal(formatNum(null), "N/A")
+    assert.equal(formatNum(5), "5.0")
+    assert.equal(formatNum(250), "250")
+    assert.equal(formatNum(1500), "1.5k")
+    assert.equal(formatNum(2_500_000), "2.50M")
   })
 
-  test("user role messages are ignored", async () => {
-    const hooks = await createPlugin()
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: {
-            role: "user",
-            id: "msg-1",
-            time: { created: Date.now() - 5000, completed: Date.now() },
-          },
-        },
-      } as any,
-    })
-
-    expect(logCalls.length).toBe(0)
-  })
-
-  test("error finish sets warn level", async () => {
-    const hooks = await createPlugin()
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            finish: "error",
-            time: { created: Date.now() - 5000, completed: Date.now() },
-          }),
-        },
-      } as any,
-    })
-
-    expect(logCalls[0].level).toBe("warn")
-  })
-
-  test("zero output tokens: TPS is null", async () => {
-    const hooks = await createPlugin()
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            tokens: { input: 1000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
-            time: { created: Date.now() - 5000, completed: Date.now() },
-          }),
-        },
-      } as any,
-    })
-
-    expect(logCalls[0].extra.tps).toBeNull()
-  })
-
-  test("missing tokens field: defaults to 0", async () => {
-    const hooks = await createPlugin()
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            tokens: undefined,
-            time: { created: Date.now() - 5000, completed: Date.now() },
-          }),
-        },
-      } as any,
-    })
-
-    expect(logCalls[0].extra.inputTokens).toBe(0)
-    expect(logCalls[0].extra.outputTokens).toBe(0)
-    const logs = snapshotNewEntries()
-    expect(logs[0].inputTokens).toBe(0)
-  })
-
-  test("missing providerID/modelID: defaults to empty string", async () => {
-    const hooks = await createPlugin()
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            providerID: undefined,
-            modelID: undefined,
-            time: { created: Date.now() - 5000, completed: Date.now() },
-          }),
-        },
-      } as any,
-    })
-
-    expect(logCalls[0].extra.model).toBe("/")
-    const logs = snapshotNewEntries()
-    expect(logs[0].model).toBe("/")
-  })
-
-  test("message.removed cleans up pending TTFT tracking", async () => {
-    const hooks = await createPlugin()
-    const createdTime = Date.now() - 5000
-
-    await hooks.event!({
-      event: {
-        type: "message.part.updated",
-        properties: {
-          part: {
-            type: "text",
-            messageID: "msg-1",
-            time: { start: createdTime + 2000 },
-          },
-        },
-      } as any,
-    })
-
-    await hooks.event!({
-      event: {
-        type: "message.removed",
-        properties: { messageID: "msg-1" },
-      } as any,
-    })
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            id: "msg-1",
-            time: { created: createdTime, completed: Date.now() },
-          }),
-        },
-      } as any,
-    })
-
-    expect(logCalls[0].extra.ttft_ms).toBeNull()
-  })
-
-  test("message.part.updated without part property: no crash", async () => {
-    const hooks = await createPlugin()
-
-    await hooks.event!({
-      event: {
-        type: "message.part.updated",
-        properties: {},
-      } as any,
-    })
-
-    expect(logCalls.length).toBe(0)
-  })
-
-  test("message.updated without properties.info: no crash", async () => {
-    const hooks = await createPlugin()
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {},
-      } as any,
-    })
-
-    expect(logCalls.length).toBe(0)
+  test("log message contains model, TTFT, TPS, latency and tokens", () => {
+    const msg = buildLogMsg(entry())
+    assert.match(msg, /b \| 2\.0s TTFT \| 50\.0 tok\/s \| 5\.0s \| ↑1\.0k ↓500/)
   })
 })
 
-describe("multi-message aggregation", () => {
-  test("two messages from same model accumulate in log", async () => {
-    const hooks = await createPlugin()
-
-    for (let i = 0; i < 2; i++) {
-      await hooks.event!({
-        event: {
-          type: "message.updated",
-          properties: {
-            info: makeAssistantMessage({
-              id: `msg-${i}`,
-              time: { created: Date.now() - 5000, completed: Date.now() },
-              cost: 0.01,
-            }),
-          },
-        } as any,
-      })
-    }
-
-    expect(logCalls.length).toBe(2)
-    expect(snapshotNewEntries().length).toBe(2)
-    const totalCost = snapshotNewEntries().reduce((s, l) => s + l.cost, 0)
-    expect(totalCost).toBeCloseTo(0.02, 5)
+describe("benchmark report", () => {
+  test("empty log returns a helpful message", () => {
+    assert.match(buildBenchmarkReport([]), /No benchmark data yet/)
   })
 
-  test("messages from different models both logged", async () => {
-    const hooks = await createPlugin()
+  test("single entry shows model stats", () => {
+    const report = buildBenchmarkReport([entry()])
+    assert.match(report, /anthropic\/claude-sonnet-4|a\/b/)
+    assert.match(report, /Requests: 1/)
+    assert.match(report, /avg 2\.0s/)
+    assert.match(report, /\$0\.0100/)
+    assert.match(report, /Cache R\/W/)
+  })
 
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            id: "msg-1",
-            providerID: "anthropic",
-            modelID: "claude-sonnet-4",
-            time: { created: Date.now() - 5000, completed: Date.now() },
-          }),
-        },
-      } as any,
-    })
+  test("filters by model name, case-insensitively", () => {
+    const report = buildBenchmarkReport(
+      [entry(), entry({ model: "openai/gpt-5", modelID: "gpt-5" })],
+      { model: "GPT" }
+    )
+    assert.match(report, /openai\/gpt-5/)
+    assert.doesNotMatch(report, /a\/b/)
+  })
 
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            id: "msg-2",
-            providerID: "openai",
-            modelID: "gpt-5",
-            cost: 0.02,
-            time: { created: Date.now() - 3000, completed: Date.now() },
-          }),
-        },
-      } as any,
-    })
+  test("last limits the sample", () => {
+    const report = buildBenchmarkReport(
+      [entry({ ttft_ms: 1000, tps: 10, latency_ms: 1000 }), entry({ ttft_ms: 2000, tps: 20, latency_ms: 2000 })],
+      { last: 1 }
+    )
+    assert.match(report, /Total requests: 1/)
+  })
 
-    const logs = snapshotNewEntries()
-    expect(logs.length).toBe(2)
-    expect(logs[0].model).toBe("anthropic/claude-sonnet-4")
-    expect(logs[1].model).toBe("openai/gpt-5")
+  test("aggregates across entries", () => {
+    const report = buildBenchmarkReport([
+      entry({ ttft_ms: 2000, tps: 50, latency_ms: 5000, cost: 0.01 }),
+      entry({ ttft_ms: 4000, tps: 100, latency_ms: 8000, cost: 0.02 }),
+    ])
+    assert.match(report, /Total requests: 2/)
+    assert.match(report, /avg 3\.0s/)
+    assert.match(report, /min 2\.0s/)
+    assert.match(report, /max 4\.0s/)
+    assert.match(report, /\$0\.0300/)
   })
 })
 
-describe("log message format", () => {
-  test("contains model name, TTFT, TPS, latency, token counts", async () => {
-    const hooks = await createPlugin()
-
-    await hooks.event!({
-      event: {
-        type: "message.updated",
-        properties: {
-          info: makeAssistantMessage({
-            time: { created: Date.now() - 5000, completed: Date.now() },
-          }),
-        },
-      } as any,
-    })
-
-    const msg = logCalls[0].message
-    expect(msg).toContain("claude-sonnet-4")
-    expect(msg).toContain("TTFT")
-    expect(msg).toContain("tok/s")
-    expect(msg).toContain("\u2191")
-    expect(msg).toContain("\u2193")
-  })
-})
-
-describe("benchmark tool", () => {
-  let backupContent: string | null = null
-  const LOG_FILE = path.join(os.homedir(), ".opencode", "throughput.jsonl")
+describe("perf markdown file", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "throughput-md-"))
 
   beforeEach(() => {
-    if (fs.existsSync(LOG_FILE)) {
-      backupContent = fs.readFileSync(LOG_FILE, "utf-8")
-      fs.unlinkSync(LOG_FILE)
-    }
+    fs.rmSync(path.join(dir, ".opencode"), { recursive: true, force: true })
   })
 
-  afterEach(() => {
-    if (fs.existsSync(LOG_FILE)) fs.unlinkSync(LOG_FILE)
-    if (backupContent !== null) {
-      fs.writeFileSync(LOG_FILE, backupContent, "utf-8")
-      backupContent = null
-    }
+  test("appends a line under .opencode/throughput.md", () => {
+    writePerfFile(dir, entry())
+    const file = path.join(dir, ".opencode", "throughput.md")
+    assert.ok(fs.existsSync(file))
+    const content = fs.readFileSync(file, "utf-8")
+    assert.match(content, /TTFT 2\.0s \| TPS 50\.0 tok\/s/)
   })
 
-  async function createPluginWithBenchmark() {
-    const { ThroughputPlugin } = await import("../src/plugins/throughput.js")
-    const hooks = await ThroughputPlugin({ client: mockClient } as any)
-    return hooks
-  }
-
-  function writeTestLogs(entries: LogEntry[]) {
-    fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true })
-    const lines = entries.map((e) => JSON.stringify(e)).join("\n") + "\n"
-    fs.writeFileSync(LOG_FILE, lines, "utf-8")
-  }
-
-  test("no data: returns helpful message", async () => {
-    const hooks = await createPluginWithBenchmark()
-    const result = await hooks.tool!.benchmark.execute({}, {} as any)
-    expect(result).toContain("No benchmark data yet")
+  test("no directory is a no-op", () => {
+    assert.doesNotThrow(() => writePerfFile(undefined, entry()))
   })
 
-  test("single entry: shows model stats", async () => {
-    writeTestLogs([
-      {
-        ts: "2026-03-21T10:00:00Z",
-        model: "anthropic/claude-sonnet-4",
-        providerID: "anthropic",
-        modelID: "claude-sonnet-4",
-        sessionID: "s1",
-        messageID: "m1",
-        ttft_ms: 2000,
-        tps: 50,
-        latency_ms: 5000,
-        inputTokens: 1000,
-        outputTokens: 500,
-        reasoningTokens: 0,
-        cacheReadTokens: 200,
-        cacheWriteTokens: 100,
-        cost: 0.01,
-        finish: "stop",
-      },
-    ])
-    const hooks = await createPluginWithBenchmark()
-    const result = await hooks.tool!.benchmark.execute({}, {} as any) as string
-    expect(result).toContain("anthropic/claude-sonnet-4")
-    expect(result).toContain("Requests: 1")
-    expect(result).toContain("2.0s")
-    expect(result).toContain("50")
-    expect(result).toContain("$0.0100")
-    expect(result).toContain("Cache R/W")
-  })
-
-  test("filter by model name", async () => {
-    writeTestLogs([
-      {
-        ts: "2026-03-21T10:00:00Z",
-        model: "anthropic/claude-sonnet-4",
-        providerID: "anthropic",
-        modelID: "claude-sonnet-4",
-        sessionID: "s1",
-        messageID: "m1",
-        ttft_ms: 2000, tps: 50, latency_ms: 5000,
-        inputTokens: 1000, outputTokens: 500, reasoningTokens: 0,
-        cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0.01, finish: "stop",
-      },
-      {
-        ts: "2026-03-21T10:01:00Z",
-        model: "openai/gpt-5",
-        providerID: "openai",
-        modelID: "gpt-5",
-        sessionID: "s1",
-        messageID: "m2",
-        ttft_ms: 500, tps: 100, latency_ms: 3000,
-        inputTokens: 800, outputTokens: 300, reasoningTokens: 0,
-        cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0.02, finish: "stop",
-      },
-    ])
-    const hooks = await createPluginWithBenchmark()
-    const result = await hooks.tool!.benchmark.execute({ model: "gpt" }, {} as any) as string
-    expect(result).toContain("openai/gpt-5")
-    expect(result).not.toContain("claude-sonnet-4")
-  })
-
-  test("case-insensitive filter", async () => {
-    writeTestLogs([
-      {
-        ts: "2026-03-21T10:00:00Z",
-        model: "anthropic/claude-sonnet-4",
-        providerID: "anthropic",
-        modelID: "claude-sonnet-4",
-        sessionID: "s1",
-        messageID: "m1",
-        ttft_ms: 2000, tps: 50, latency_ms: 5000,
-        inputTokens: 1000, outputTokens: 500, reasoningTokens: 0,
-        cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0.01, finish: "stop",
-      },
-    ])
-    const hooks = await createPluginWithBenchmark()
-    const result = await hooks.tool!.benchmark.execute({ model: "CLAUDE" }, {} as any) as string
-    expect(result).toContain("claude-sonnet-4")
-  })
-
-  test("last parameter limits entries", async () => {
-    writeTestLogs([
-      {
-        ts: "2026-03-21T10:00:00Z", model: "a/b", providerID: "a", modelID: "b",
-        sessionID: "s1", messageID: "m1",
-        ttft_ms: 1000, tps: 10, latency_ms: 1000,
-        inputTokens: 100, outputTokens: 50, reasoningTokens: 0,
-        cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0.001, finish: "stop",
-      },
-      {
-        ts: "2026-03-21T10:01:00Z", model: "a/b", providerID: "a", modelID: "b",
-        sessionID: "s1", messageID: "m2",
-        ttft_ms: 2000, tps: 20, latency_ms: 2000,
-        inputTokens: 200, outputTokens: 100, reasoningTokens: 0,
-        cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0.002, finish: "stop",
-      },
-    ])
-    const hooks = await createPluginWithBenchmark()
-    const result = await hooks.tool!.benchmark.execute({ last: 1 }, {} as any) as string
-    expect(result).toContain("Total requests: 1")
-  })
-
-  test("aggregation across multiple entries", async () => {
-    writeTestLogs([
-      {
-        ts: "2026-03-21T10:00:00Z", model: "a/b", providerID: "a", modelID: "b",
-        sessionID: "s1", messageID: "m1",
-        ttft_ms: 2000, tps: 50, latency_ms: 5000,
-        inputTokens: 1000, outputTokens: 500, reasoningTokens: 0,
-        cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0.01, finish: "stop",
-      },
-      {
-        ts: "2026-03-21T10:01:00Z", model: "a/b", providerID: "a", modelID: "b",
-        sessionID: "s1", messageID: "m2",
-        ttft_ms: 4000, tps: 100, latency_ms: 8000,
-        inputTokens: 2000, outputTokens: 1000, reasoningTokens: 0,
-        cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0.02, finish: "stop",
-      },
-    ])
-    const hooks = await createPluginWithBenchmark()
-    const result = await hooks.tool!.benchmark.execute({}, {} as any) as string
-    expect(result).toContain("Total requests: 2")
-    expect(result).toContain("avg 3.0s")
-    expect(result).toContain("min 2.0s")
-    expect(result).toContain("max 4.0s")
-    expect(result).toContain("$0.0300")
+  test("notes a non-stop finish", () => {
+    writePerfFile(dir, entry({ finish: "length" }))
+    const content = fs.readFileSync(path.join(dir, ".opencode", "throughput.md"), "utf-8")
+    assert.match(content, /\| length\n$/)
   })
 })

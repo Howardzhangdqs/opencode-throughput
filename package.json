@@ -1,20 +1,24 @@
 {
   "name": "opencode-throughput",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "description": "Real-time LLM performance monitoring plugin for OpenCode. Tracks TTFT, TPS, latency, token usage and cost per model with toast notifications and JSONL logging.",
   "type": "module",
   "main": "./src/index.ts",
   "exports": {
     ".": "./src/index.ts",
-    "./plugins/*": "./src/plugins/*"
+    "./tui": "./src/tui.ts",
+    "./metrics": "./src/metrics.ts",
+    "./report": "./src/report.ts",
+    "./types": "./src/types.ts"
   },
   "files": [
     "src"
   ],
   "scripts": {
-    "build": "bun build src/index.ts --outdir dist --target node",
-    "prepublishOnly": "bun run build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --experimental-strip-types test/*.test.ts",
+    "build": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck"
   },
   "keywords": [
     "opencode",
@@ -33,11 +37,10 @@
     "type": "git",
     "url": "git+https://github.com/Howardzhangdqs/opencode-throughput.git"
   },
-  "peerDependencies": {
-    "@opencode-ai/plugin": ">=1.0.0"
+  "dependencies": {
+    "@opencode/plugin": "^2.2.5"
   },
   "devDependencies": {
-    "@opencode-ai/plugin": "^1.2.27",
     "@types/node": "^25.5.0",
     "typescript": "^5.7.0"
   }
